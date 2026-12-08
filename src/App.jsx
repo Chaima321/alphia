@@ -61,12 +61,25 @@ const samePlan = (a, b) =>
 const DEFAULT_PLAN = PRESETS[0].plan;
 const plannedFor = (plan, s) =>
   plan.fast.includes(parse(s).getDay()) ? plan.fastCount : plan.base;
-// number of verses planned on a given date (Friday is rest unless chosen)
-const versesOn = (plan, d) => {
+// revision days: date -> { from, to }. No new verses are scheduled on them.
+// module-level like MONTHS; Home refreshes it on every render
+let REVISIONS = new Map();
+const LS_REVISIONS = "alphia-revisions";
+const readLocalRevisions = () => {
+  try { return JSON.parse(localStorage.getItem(LS_REVISIONS) || "[]"); } catch { return []; }
+};
+const writeLocalRevisions = (v) => {
+  try { localStorage.setItem(LS_REVISIONS, JSON.stringify(v)); } catch { /* ignore */ }
+};
+
+// number of verses the weekly program gives a date (Friday is rest unless chosen)
+const programVerses = (plan, d) => {
   const wd = d.getDay();
   if (plan.fast.includes(wd)) return plan.fastCount;
   return wd === 5 ? 0 : plan.base;
 };
+// same, but a revision day has no new verses
+const versesOn = (plan, d) => (REVISIONS.has(key(d)) ? 0 : programVerses(plan, d));
 // is this day a planned working day? (only these days can show a red "missed" circle)
 const isPlannedDay = (plan, s) => versesOn(plan, parse(s)) > 0;
 // number of verses to preselect on the chips (a rest day falls back to the usual session size)
@@ -112,7 +125,7 @@ function expectedBy(plan, idx, x) {
   };
   const total = capTo(end);
   if (total === 0) return m.target;
-  const base = idx > 0 ? MONTHS[idx - 1].target : m.target - total;
+  const base = monthBase(plan, idx);
   return Math.min(m.target, base + Math.round(((m.target - base) * capTo(x)) / total));
 }
 // Verse the month starts from: the previous deadline, or (first month) the target minus the
@@ -121,7 +134,7 @@ function monthBase(plan, idx) {
   if (idx > 0) return MONTHS[idx - 1].target;
   const m = MONTHS[idx];
   let c = 0;
-  for (let d = parse(m.start); d <= parse(m.end); d = addDays(d, 1)) c += versesOn(plan, d);
+  for (let d = parse(m.start); d <= parse(m.end); d = addDays(d, 1)) c += programVerses(plan, d);
   return m.target - c;
 }
 
@@ -157,6 +170,7 @@ function finishDate(remaining, plan, from) {
     if (left <= 0) return d;
     d = addDays(d, 1);
     const wd = d.getDay();
+    if (REVISIONS.has(key(d))) continue;
     if (wd === 5 && !plan.fast.includes(5)) continue;
     left -= plan.fast.includes(wd) ? plan.fastCount : plan.base;
   }
@@ -283,6 +297,8 @@ function Home({ user }) {
   const [sel, setSel] = useState(key(new Date()));
   const [extra, setExtra] = useState(readLocalMonths);
   const [monthsDb, setMonthsDb] = useState(false);
+  const [revisions, setRevisions] = useState(readLocalRevisions);
+  const [revisionsDb, setRevisionsDb] = useState(false);
   const [applied, setApplied] = useState(() => {
     try { return localStorage.getItem("alphia-applied") !== "0"; } catch { return true; }
   });
@@ -292,7 +308,7 @@ function Home({ user }) {
   };
 
   const load = useCallback(async () => {
-    const [p, e, pl, pm] = await Promise.all([
+    const [p, e, pl, pm, rv] = await Promise.all([
       supabase.from("profiles").select("*"),
       supabase
         .from("entries")
@@ -301,6 +317,7 @@ function Home({ user }) {
         .order("id", { ascending: false }),
       supabase.from("plan").select("*").eq("id", 1).maybeSingle(),
       supabase.from("plan_months").select("*").order("start_day", { ascending: true }),
+      supabase.from("revisions").select("*"),
     ]);
     const bad = p.error || e.error;
     if (bad) return setErr(bad.message);
@@ -314,6 +331,10 @@ function Home({ user }) {
       setMonthsDb(true);
       setExtra(pm.data.map((r) => ({ id: r.id, start: r.start_day, end: r.end_day, target: r.target })));
     }
+    if (!rv.error && rv.data) {
+      setRevisionsDb(true);
+      setRevisions(rv.data.map((r) => ({ day: r.day, from: r.from_verse, to: r.to_verse })));
+    }
     setLoaded(true);
   }, []);
 
@@ -322,6 +343,7 @@ function Home({ user }) {
   }, [load]);
 
   MONTHS = buildMonths(extra);
+  REVISIONS = new Map(revisions.map((r) => [r.day, r]));
 
   if (!loaded) return <p className="center">{err || "جارٍ التحميل…"}</p>;
 
@@ -388,6 +410,27 @@ function Home({ user }) {
       .update({ base: next.base, fast_count: next.fastCount, fast: next.fast, updated_at: new Date().toISOString() })
       .eq("id", 1)
       .then(({ error }) => error && setErr(error.message));
+  };
+  // one revision per date: saving the same date again replaces it
+  const addRevision = (day, a, b) => {
+    if (!day) return setErr("اختاري تاريخ المراجعة."), false;
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a < 1 || b < a || b > TOTAL)
+      return setErr(`أدخلي أبياتًا صحيحة بين ١ و ${ar(TOTAL)}.`), false;
+    setErr("");
+    if (revisionsDb) {
+      run(supabase.from("revisions").upsert({ day, from_verse: a, to_verse: b }));
+    } else {
+      const next = [...revisions.filter((r) => r.day !== day), { day, from: a, to: b }];
+      setRevisions(next);
+      writeLocalRevisions(next);
+    }
+    return true;
+  };
+  const removeRevision = (day) => {
+    if (revisionsDb) return run(supabase.from("revisions").delete().eq("day", day));
+    const next = revisions.filter((r) => r.day !== day);
+    setRevisions(next);
+    writeLocalRevisions(next);
   };
   const addMonth = (start, end, target) => {
     const last = MONTHS[MONTHS.length - 1];
@@ -464,7 +507,7 @@ function Home({ user }) {
         </>
       )}
 
-      {tab === "plan" && (
+      {isAdmin && tab === "plan" && (
         <>
           <Plan
             plan={plan}
@@ -475,6 +518,13 @@ function Home({ user }) {
             pace={pace}
             streak={streak}
             startFrom={startFrom}
+          />
+
+          <RevisionsManager
+            revisions={revisions}
+            shared={revisionsDb}
+            onAdd={addRevision}
+            onRemove={removeRevision}
           />
 
           <MonthsManager
@@ -514,19 +564,22 @@ function Home({ user }) {
         </>
       )}
 
-      <nav className="tabbar" aria-label="التنقل">
-        {TABS.map(([id, icon, text]) => (
-          <button
-            key={id}
-            className={tab === id ? "tab on" : "tab"}
-            aria-current={tab === id ? "page" : undefined}
-            onClick={() => { setTab(id); window.scrollTo({ top: 0 }); }}
-          >
-            <span aria-hidden="true">{icon}</span>
-            {text}
-          </button>
-        ))}
-      </nav>
+      {/* only the admin gets the plan section; with one section there is no tab bar */}
+      {isAdmin && (
+        <nav className="tabbar" aria-label="التنقل">
+          {TABS.map(([id, icon, text]) => (
+            <button
+              key={id}
+              className={tab === id ? "tab on" : "tab"}
+              aria-current={tab === id ? "page" : undefined}
+              onClick={() => { setTab(id); window.scrollTo({ top: 0 }); }}
+            >
+              <span aria-hidden="true">{icon}</span>
+              {text}
+            </button>
+          ))}
+        </nav>
+      )}
     </main>
   );
 }
@@ -820,12 +873,17 @@ function DayPanel({ sel, plan, entries, profiles, meId, busy, applied, posAt, re
   const todayKey = key(new Date());
   const deadline = MONTHS.find((x) => x.end === sel)?.target;
   const dayEntries = entries.filter((e) => e.day === sel);
+  const revision = REVISIONS.get(sel);
+  const ticked = dayEntries.some((e) => e.user_id === meId);
 
   return (
     <section className="card daypanel">
       <h2>{sel === todayKey ? "اليوم" : "يوم محدد"} · <span className="muted">{pretty(sel)}</span></h2>
       {deadline && <p className="muted note">🎯 موعد الوصول إلى البيت <bdi>{ar(deadline)}</bdi></p>}
-      <DayCheck
+      {revision && (
+        <p className="rev-note">📖 يوم مراجعة: من البيت <bdi>{ar(revision.from)}</bdi> إلى البيت <bdi>{ar(revision.to)}</bdi></p>
+      )}
+      {(!revision || ticked) && <DayCheck
         k={sel}
         label="حفظتُ أبيات هذا اليوم"
         plan={plan}
@@ -836,7 +894,7 @@ function DayPanel({ sel, plan, entries, profiles, meId, busy, applied, posAt, re
         posAt={posAt}
         reached={reached}
         onToggle={onToggle}
-      />
+      />}
       {dayEntries.length > 0 && (
         <ul className="history">
           {dayEntries.map((e) => (
@@ -851,6 +909,60 @@ function DayPanel({ sel, plan, entries, profiles, meId, busy, applied, posAt, re
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  );
+}
+
+/* ---------- revision days ---------- */
+function RevisionsManager({ revisions, shared, onAdd, onRemove }) {
+  const [day, setDay] = useState("");
+  const [a, setA] = useState("");
+  const [b, setB] = useState("");
+  const sorted = [...revisions].sort((x, y) => (x.day < y.day ? -1 : 1));
+
+  const submit = () => {
+    if (onAdd(day, Number(a), Number(b))) {
+      setDay("");
+      setA("");
+      setB("");
+    }
+  };
+
+  return (
+    <section className="card">
+      <h2>أيام المراجعة</h2>
+      <ul className="goals">
+        {sorted.map((r) => (
+          <li key={r.day} className="goal">
+            <div className="goal-main">
+              <strong>{longDate(parse(r.day))}</strong>
+              <span className="block goal-line">من البيت <bdi>{ar(r.from)}</bdi> إلى البيت <bdi>{ar(r.to)}</bdi></span>
+            </div>
+            <button className="link danger" onClick={() => onRemove(r.day)}>حذف</button>
+          </li>
+        ))}
+      </ul>
+
+      <div className="month-form">
+        <label>
+          من البيت
+          <input type="number" min="1" max={TOTAL} value={a} onChange={(e) => setA(e.target.value)} />
+        </label>
+        <label>
+          إلى البيت
+          <input type="number" min="1" max={TOTAL} value={b} onChange={(e) => setB(e.target.value)} />
+        </label>
+        <label>
+          التاريخ
+          <input type="date" value={day} onChange={(e) => setDay(e.target.value)} />
+        </label>
+      </div>
+      <button className="check" onClick={submit}>إضافة يوم مراجعة</button>
+      {!shared && (
+        <p className="muted note">
+          أيام المراجعة تُحفظ على هذا الجهاز فقط. لتراها ياسمين أنشئي جدول revisions في Supabase.
+        </p>
       )}
     </section>
   );
@@ -962,6 +1074,8 @@ function HistoryCalendar({ entries, profiles, meId, plan, applied, onApply, sel,
   };
   // verses to print inside a day: what was logged, otherwise what the schedule assigns
   const versesFor = (k) => {
+    const r = REVISIONS.get(k);
+    if (r) return label(r.from, r.to);
     const day = mine.filter((e) => e.day === k);
     if (day.length)
       return label(Math.min(...day.map((e) => e.from_verse)), Math.max(...day.map((e) => e.to_verse)));
@@ -1042,7 +1156,7 @@ function HistoryCalendar({ entries, profiles, meId, plan, applied, onApply, sel,
           return (
             <button
               key={k}
-              className={`cal-day ${status(k)} ${k === sel ? "sel" : ""} ${k === todayKey ? "today" : ""} ${deadlines.has(k) ? "deadline" : ""}`}
+              className={`cal-day ${status(k)} ${REVISIONS.has(k) ? "rev" : ""} ${k === sel ? "sel" : ""} ${k === todayKey ? "today" : ""} ${deadlines.has(k) ? "deadline" : ""}`}
               onClick={() => setSel(k)}
               aria-label={pretty(k)}
             >
@@ -1054,7 +1168,7 @@ function HistoryCalendar({ entries, profiles, meId, plan, applied, onApply, sel,
       </div>
 
       <p className="cal-legend muted">
-        <span className="dot done" /> محفوظ <span className="dot miss" /> فاتها يوم مخطَّط <span className="dot plan" /> يوم مخطَّط <span className="dot goal" /> موعد هدف
+        <span className="dot done" /> محفوظ <span className="dot miss" /> فاتها يوم مخطَّط <span className="dot plan" /> يوم مخطَّط <span className="dot goal" /> موعد الإختبار <span className="dot rev" /> مراجعة
       </p>
     </section>
   );

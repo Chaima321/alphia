@@ -1005,3 +1005,27 @@ summary:focus-visible {
 .daypanel .daycheck {
   margin-top: 0.4rem;
 }
+
+/* ---------- revision days ---------- */
+.cal-day.rev:not(.sel) {
+  border: 2px solid #6a5acd;
+  background: #efedfb;
+  color: #40338f;
+}
+
+.cal-day.rev:not(.sel) .cal-v {
+  color: #40338f;
+}
+
+.dot.rev {
+  border-color: #6a5acd;
+  background: #efedfb;
+}
+
+.rev-note {
+  padding: 0.75rem;
+  border-radius: 12px;
+  background: #efedfb;
+  color: #40338f;
+  font-weight: 600;
+}
