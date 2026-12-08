@@ -1256,7 +1256,7 @@ function HistoryCalendar({ entries, profiles, meId, plan, applied, onApply, sel,
       </div>
 
       <p className="cal-legend muted">
-        <span className="dot done" /> محفوظ <span className="dot miss" /> فاتها يوم مخطَّط <span className="dot plan" /> يوم مخطَّط <span className="dot goal" /> موعد هدف <span className="dot rev" /> مراجعة
+        <span className="dot done" /> محفوظ <span className="dot miss" /> فاتها يوم مخطَّط <span className="dot plan" /> يوم مخطَّط <span className="dot goal" /> موعد الإختبار <span className="dot rev" /> مراجعة
       </p>
     </section>
   );
