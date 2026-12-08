@@ -38,9 +38,116 @@ const longDate = (d) =>
 
 // getDay() values; Friday (5) is a rest day unless chosen as a fast day
 const WEEK = [[6, "السبت"], [0, "الأحد"], [1, "الاثنين"], [2, "الثلاثاء"], [3, "الأربعاء"], [4, "الخميس"], [5, "الجمعة"]];
-const DEFAULT_PLAN = { base: 2, fastCount: 4, fast: [4] };
+// Ready-made programs (can be edited, deleted, or extended from "تعديل الخطة")
+const PRESETS = [
+  { id: "daily2", name: "٢ أبيات يوميًا (عدا الجمعة)", plan: { base: 2, fastCount: 4, fast: [] } },
+  { id: "mtw4", name: "٤ أبيات: الاثنين والثلاثاء والأربعاء", plan: { base: 0, fastCount: 4, fast: [1, 2, 3] } },
+];
+const LS_PROGRAMS = "alphia-programs";
+const readPrograms = () => {
+  try {
+    const v = JSON.parse(localStorage.getItem(LS_PROGRAMS));
+    return Array.isArray(v) ? v : PRESETS;
+  } catch { return PRESETS; }
+};
+const writePrograms = (v) => {
+  try { localStorage.setItem(LS_PROGRAMS, JSON.stringify(v)); } catch { /* ignore */ }
+};
+const samePlan = (a, b) =>
+  a.base === b.base &&
+  a.fastCount === b.fastCount &&
+  [...a.fast].sort().join() === [...b.fast].sort().join();
+// Standard program: 2 verses every day except Friday
+const DEFAULT_PLAN = PRESETS[0].plan;
 const plannedFor = (plan, s) =>
   plan.fast.includes(parse(s).getDay()) ? plan.fastCount : plan.base;
+// number of verses planned on a given date (Friday is rest unless chosen)
+const versesOn = (plan, d) => {
+  const wd = d.getDay();
+  if (plan.fast.includes(wd)) return plan.fastCount;
+  return wd === 5 ? 0 : plan.base;
+};
+// is this day a planned working day? (only these days can show a red "missed" circle)
+const isPlannedDay = (plan, s) => versesOn(plan, parse(s)) > 0;
+// number of verses to preselect on the chips (a rest day falls back to the usual session size)
+const defaultCount = (plan, s) => plannedFor(plan, s) || plan.fastCount;
+
+// monthly milestones: the course must reach `target` by the end date.
+// The first three are built in; later months are added from the "خطط الأشهر" form.
+const DEFAULT_MONTHS = [
+  { start: "2026-11-19", end: "2026-12-18", target: 222 },
+  { start: "2026-12-19", end: "2027-01-17", target: 274 },
+  { start: "2027-01-18", end: "2027-02-05", target: 306 },
+];
+const ORD = ["الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر", "الحادي عشر", "الثاني عشر"];
+const buildMonths = (extra) =>
+  [...DEFAULT_MONTHS, ...extra]
+    .sort((x, y) => (x.start < y.start ? -1 : 1))
+    .map((m, i) => ({ ...m, title: `الشهر ${ORD[i + 1] ?? ar(i + 2)}` }));
+// module-level so the pure helpers below can read it; Home refreshes it on every render
+let MONTHS = buildMonths([]);
+const lastEnd = () => MONTHS[MONTHS.length - 1].end;
+
+// extra months are kept on this device when the shared table is not available
+const LS_MONTHS = "alphia-months";
+const readLocalMonths = () => {
+  try { return JSON.parse(localStorage.getItem(LS_MONTHS) || "[]"); } catch { return []; }
+};
+const writeLocalMonths = (v) => {
+  try { localStorage.setItem(LS_MONTHS, JSON.stringify(v)); } catch { /* ignore */ }
+};
+const bayt = (n) => (n === 1 ? "بيت" : "أبيات");
+
+// Where should you be at the END of day `x` to hit month `idx`'s deadline on the plan?
+// Verses are spread over the planned days of the month, from the previous deadline
+// (or, for the first month, from the deadline minus the month's planned total) up to the target.
+function expectedBy(plan, idx, x) {
+  const m = MONTHS[idx];
+  const start = parse(m.start);
+  const end = parse(m.end);
+  const capTo = (limit) => {
+    let c = 0;
+    for (let d = start; d <= limit && d <= end; d = addDays(d, 1)) c += versesOn(plan, d);
+    return c;
+  };
+  const total = capTo(end);
+  if (total === 0) return m.target;
+  const base = idx > 0 ? MONTHS[idx - 1].target : m.target - total;
+  return Math.min(m.target, base + Math.round(((m.target - base) * capTo(x)) / total));
+}
+// Verse the month starts from: the previous deadline, or (first month) the target minus the
+// verses the plan covers during the month.
+function monthBase(plan, idx) {
+  if (idx > 0) return MONTHS[idx - 1].target;
+  const m = MONTHS[idx];
+  let c = 0;
+  for (let d = parse(m.start); d <= parse(m.end); d = addDays(d, 1)) c += versesOn(plan, d);
+  return m.target - c;
+}
+
+// The verses assigned to a given day by the deadlines: from the previous day's expected
+// position + 1 up to this day's expected position. null on rest days / after the last deadline.
+function scheduleFor(plan, k) {
+  if (k > MONTHS[MONTHS.length - 1].end) return null;
+  const d = parse(k);
+  if (versesOn(plan, d) <= 0) return null;
+  const idx = MONTHS.findIndex((m) => k <= m.end);
+  const lo = expectedBy(plan, idx, addDays(d, -1)) + 1;
+  const hi = expectedBy(plan, idx, d);
+  return hi >= lo ? { lo, hi } : null;
+}
+const monthIndexFor = (todayKey) => {
+  const i = MONTHS.findIndex((m) => todayKey <= m.end);
+  return i === -1 ? MONTHS.length - 1 : i;
+};
+
+// A planned day whose verses are already within what was memorized counts as done,
+// even without a log for that exact date (e.g. after changing the program).
+const isCovered = (plan, k, reached) =>
+  k >= MONTHS[0].start &&
+  k <= lastEnd() &&
+  isPlannedDay(plan, k) &&
+  expectedBy(plan, monthIndexFor(k), parse(k)) <= reached;
 
 // day-by-day simulation, skipping Fridays. Returns null if it never ends.
 function finishDate(remaining, plan, from) {
@@ -65,20 +172,26 @@ function paceOf(entries, uid) {
   return total > 0 ? total / 12 : null;
 }
 
-// consecutive working days with a log (Fridays never break the streak)
-function streakOf(entries, uid) {
+// consecutive planned days with a log (rest days never break the streak)
+function streakOf(entries, uid, plan, reached) {
   const days = new Set(entries.filter((e) => e.user_id === uid).map((e) => e.day));
+  const done = (k) => days.has(k) || isCovered(plan, k, reached);
   let d = new Date();
-  if (!days.has(key(d))) d = addDays(d, -1);
+  if (!done(key(d))) d = addDays(d, -1);
   let n = 0;
   for (let i = 0; i < 400; i++) {
-    if (d.getDay() === 5 && !days.has(key(d))) { d = addDays(d, -1); continue; }
-    if (!days.has(key(d))) break;
+    if (!isPlannedDay(plan, key(d)) && !done(key(d))) { d = addDays(d, -1); continue; }
+    if (!done(key(d))) break;
     n++;
     d = addDays(d, -1);
   }
   return n;
 }
+
+const TABS = [
+  ["home", "🏠", "الرئيسية"],
+  ["plan", "🎯", "الخطة"],
+];
 
 /* ---------- root ---------- */
 export default function App() {
@@ -162,16 +275,24 @@ function Home({ user }) {
   const [entries, setEntries] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [err, setErr] = useState("");
-  const [saved, setSaved] = useState(false);
   const [plan, setPlan] = useState(DEFAULT_PLAN);
-  const [goals, setGoals] = useState([]);
-  const [count, setCount] = useState(2);
-  const [date, setDate] = useState(key(new Date()));
   const [startInput, setStartInput] = useState("");
   const [startFor, setStartFor] = useState(user.id);
+  const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState("home");
+  const [sel, setSel] = useState(key(new Date()));
+  const [extra, setExtra] = useState(readLocalMonths);
+  const [monthsDb, setMonthsDb] = useState(false);
+  const [applied, setApplied] = useState(() => {
+    try { return localStorage.getItem("alphia-applied") !== "0"; } catch { return true; }
+  });
+  const applySchedule = (v) => {
+    setApplied(v);
+    try { localStorage.setItem("alphia-applied", v ? "1" : "0"); } catch { /* ignore */ }
+  };
 
   const load = useCallback(async () => {
-    const [p, e, pl, g] = await Promise.all([
+    const [p, e, pl, pm] = await Promise.all([
       supabase.from("profiles").select("*"),
       supabase
         .from("entries")
@@ -179,7 +300,7 @@ function Home({ user }) {
         .order("day", { ascending: false })
         .order("id", { ascending: false }),
       supabase.from("plan").select("*").eq("id", 1).maybeSingle(),
-      supabase.from("goals").select("*").order("target", { ascending: true }),
+      supabase.from("plan_months").select("*").order("start_day", { ascending: true }),
     ]);
     const bad = p.error || e.error;
     if (bad) return setErr(bad.message);
@@ -188,7 +309,11 @@ function Home({ user }) {
     setEntries(e.data);
     if (pl.data)
       setPlan({ base: pl.data.base, fastCount: pl.data.fast_count, fast: pl.data.fast });
-    if (g.data) setGoals(g.data);
+    // shared months table (optional): falls back to this device when it does not exist
+    if (!pm.error && pm.data) {
+      setMonthsDb(true);
+      setExtra(pm.data.map((r) => ({ id: r.id, start: r.start_day, end: r.end_day, target: r.target })));
+    }
     setLoaded(true);
   }, []);
 
@@ -196,17 +321,7 @@ function Home({ user }) {
     load();
   }, [load]);
 
-  useEffect(() => {
-    if (!saved) return;
-    const t = setTimeout(() => setSaved(false), 2500);
-    return () => clearTimeout(t);
-  }, [saved]);
-
-  // once data is loaded, start with the planned number for today
-  useEffect(() => {
-    if (loaded) setCount(plannedFor(plan, key(new Date())));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded]);
+  MONTHS = buildMonths(extra);
 
   if (!loaded) return <p className="center">{err || "جارٍ التحميل…"}</p>;
 
@@ -226,11 +341,12 @@ function Home({ user }) {
   const upto = (p) =>
     Math.max(p.memorized_upto, ...entries.filter((e) => e.user_id === p.id).map((e) => e.to_verse));
 
-  const from = upto(me) + 1;
-  const to = upto(me) + count;
-  const isFriday = parse(date).getDay() === 5;
+  // where I was at the end of day k (starting point + everything logged up to that day)
+  const posAt = (k) =>
+    Math.max(me.memorized_upto, ...entries.filter((e) => e.user_id === me.id && e.day <= k).map((e) => e.to_verse));
+
   const pace = paceOf(entries, me.id);
-  const streak = streakOf(entries, me.id);
+  const streak = streakOf(entries, me.id, plan, upto(me));
   const loggedToday = entries.some((e) => e.user_id === me.id && e.day === todayKey);
   const startFrom = loggedToday ? new Date() : addDays(new Date(), -1);
 
@@ -243,11 +359,28 @@ function Home({ user }) {
     }
   };
 
-  const log = () =>
-    run(
-      supabase.from("entries").insert({ user_id: user.id, day: date, from_verse: from, to_verse: to }),
-      () => setSaved(true)
-    );
+  // tick / untick a day: ticking records a session for that day, unticking removes it
+  const toggleDay = async (k, on) => {
+    if (busy) return;
+    setBusy(true);
+    // when the schedule is applied, ticking a day saves exactly what the deadlines assign to it
+    const sched = applied ? scheduleFor(plan, k) : null;
+    const q = on
+      ? supabase.from("entries").insert({
+          user_id: user.id,
+          day: k,
+          from_verse: sched ? sched.lo : upto(me) + 1,
+          to_verse: sched ? sched.hi : upto(me) + defaultCount(plan, k),
+        })
+      : supabase.from("entries").delete().eq("user_id", user.id).eq("day", k);
+    const { error } = await q;
+    if (error) setErr(error.message);
+    else {
+      setErr("");
+      await load();
+    }
+    setBusy(false);
+  };
   const savePlan = (next) => {
     setPlan(next);
     supabase
@@ -256,11 +389,29 @@ function Home({ user }) {
       .eq("id", 1)
       .then(({ error }) => error && setErr(error.message));
   };
-  const addGoal = (target, note) => {
-    if (goals.some((x) => x.target === target)) return setErr("هذا الهدف موجود مسبقًا.");
-    run(supabase.from("goals").insert({ target, note: note || null }));
+  const addMonth = (start, end, target) => {
+    const last = MONTHS[MONTHS.length - 1];
+    if (!start || !end) return setErr("اختاري تاريخ البداية والنهاية."), false;
+    if (start <= last.end) return setErr(`يجب أن يبدأ الشهر الجديد بعد ${longDate(parse(last.end))}.`), false;
+    if (end < start) return setErr("تاريخ النهاية قبل البداية."), false;
+    if (!Number.isInteger(target) || target <= last.target || target > TOTAL)
+      return setErr(`رقم الهدف يجب أن يكون بين ${ar(last.target + 1)} و ${ar(TOTAL)}.`), false;
+    setErr("");
+    if (monthsDb) {
+      run(supabase.from("plan_months").insert({ start_day: start, end_day: end, target }));
+    } else {
+      const next = [...extra, { id: String(Date.now()), start, end, target }];
+      setExtra(next);
+      writeLocalMonths(next);
+    }
+    return true;
   };
-  const removeGoal = (id) => run(supabase.from("goals").delete().eq("id", id));
+  const removeMonth = (id) => {
+    if (monthsDb) return run(supabase.from("plan_months").delete().eq("id", id));
+    const next = extra.filter((x) => String(x.id) !== String(id));
+    setExtra(next);
+    writeLocalMonths(next);
+  };
   const remove = (id) => run(supabase.from("entries").delete().eq("id", id));
   const saveStart = () => {
     const n = Number(startInput);
@@ -284,151 +435,167 @@ function Home({ user }) {
 
       {err && <p className="error banner">{err}</p>}
 
-      <NextGoal
-        goals={goals}
-        upto={upto}
-        me={me}
-        plan={plan}
-        startFrom={startFrom}
-      />
-
-      <section className="hero">
-        <p className="hero-label">أبياتك القادمة</p>
-        <p className="big" lang="ar">{label(from, to)}</p>
-        <p className="hero-sub">تبدأين من البيت {ar(from)}</p>
-      </section>
-
-      <section className="card">
-        <h2>كم بيتًا حفظتِ؟</h2>
-        <div className="chips" role="group" aria-label="عدد الأبيات">
-          {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-            <button
-              key={n}
-              className={n === count ? "chip on" : "chip"}
-              aria-pressed={n === count}
-              onClick={() => setCount(n)}
-            >
-              {ar(n)}
-            </button>
-          ))}
-        </div>
-
-        <label>
-          اليوم
-          <input type="date" value={date} onChange={(e) => {
-              const v = e.target.value || todayKey;
-              setDate(v);
-              setCount(plannedFor(plan, v));
-            }} />
-        </label>
-        {date !== todayKey && (
-          <p className="muted note">أنتِ تسجّلين ليوم {pretty(date)} وليس اليوم.</p>
-        )}
-        {isFriday && <p className="muted note">{plan.fast.includes(5) ? "الجمعة يوم تسريع في خطتكما." : "الجمعة يوم راحة في الخطة، لكن يمكنك التسجيل فيها للاستدراك."}</p>}
-
-        <button className="check" onClick={log}>
-          {saved ? "تم الحفظ ✓" : "حفظتُ هذه الأبيات"}
-        </button>
-      </section>
-
-      <Plan
-        plan={plan}
-        setPlan={savePlan}
-        profiles={profiles}
-        upto={upto}
-        me={me}
-        pace={pace}
-        streak={streak}
-        startFrom={startFrom}
-        goals={goals}
-      />
-
-      <Goals
-        goals={goals}
-        profiles={profiles}
-        upto={upto}
-        me={me}
-        plan={plan}
-        startFrom={startFrom}
-        onAdd={addGoal}
-        onRemove={removeGoal}
-      />
-
-      <section className="card">
-        <h2>اليوم</h2>
-        <ul className="status">
-          {profiles.map((p) => {
-            const today = entries.filter((e) => e.user_id === p.id && e.day === todayKey);
-            const lo = today.length ? Math.min(...today.map((e) => e.from_verse)) : null;
-            const hi = today.length ? Math.max(...today.map((e) => e.to_verse)) : null;
-            return (
-              <li key={p.id} className={today.length ? "yes" : ""}>
-                <span className="avatar" aria-hidden="true">{initial(p.name)}</span>
-                <span className="grow">
-                  <strong>{arName(p.name)}</strong>
-                  <span className="muted block">وصلت إلى البيت <bdi>{ar(upto(p))}</bdi></span>
-                </span>
-                <span className="state">
-                  {today.length ? (
-                    <>
-                      <bdi className="nums">{label(lo, hi)}</bdi> ✓
-                    </>
-                  ) : (
-                    "لم تسجّل بعد"
-                  )}
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-      </section>
-
-      <HistoryCalendar entries={entries} profiles={profiles} meId={user.id} onRemove={remove} />
-
-      {isAdmin && (
-        <details className="settings">
-          <summary>نقطة البداية (للمشرفة فقط)</summary>
-          <label>
-            الشخص
-            <select value={startFor} onChange={(e) => setStartFor(e.target.value)}>
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>{arName(p.name)}</option>
-              ))}
-            </select>
-          </label>
-          <p className="muted">
-            الأبيات المحفوظة قبل استخدام الموقع: إلى البيت {ar(startTarget.memorized_upto)}.
-          </p>
-          <div className="row">
-            <input
-              type="number"
-              min="0"
-              placeholder="مثال: 93"
-              value={startInput}
-              onChange={(e) => setStartInput(e.target.value)}
-            />
-            <button className="primary" onClick={saveStart}>حفظ</button>
-          </div>
-        </details>
+      {tab === "home" && (
+        <>
+          <HistoryCalendar
+            entries={entries}
+            profiles={profiles}
+            meId={user.id}
+            plan={plan}
+            applied={applied}
+            onApply={applySchedule}
+            sel={sel}
+            setSel={setSel}
+          />
+          <DayPanel
+            sel={sel}
+            plan={plan}
+            entries={entries}
+            profiles={profiles}
+            meId={user.id}
+            busy={busy}
+            applied={applied}
+            posAt={posAt}
+            reached={upto(me)}
+            onToggle={toggleDay}
+            onRemove={remove}
+          />
+          <MonthSummary profiles={profiles} upto={upto} plan={plan} />
+        </>
       )}
+
+      {tab === "plan" && (
+        <>
+          <Plan
+            plan={plan}
+            setPlan={savePlan}
+            profiles={profiles}
+            upto={upto}
+            me={me}
+            pace={pace}
+            streak={streak}
+            startFrom={startFrom}
+          />
+
+          <MonthsManager
+            months={MONTHS}
+            customIds={new Set(extra.map((x) => String(x.id)))}
+            shared={monthsDb}
+            onAdd={addMonth}
+            onRemove={removeMonth}
+          />
+
+        {isAdmin && (
+          <details className="settings">
+            <summary>نقطة البداية (للمشرفة فقط)</summary>
+            <label>
+              الشخص
+              <select value={startFor} onChange={(e) => setStartFor(e.target.value)}>
+                {profiles.map((p) => (
+                  <option key={p.id} value={p.id}>{arName(p.name)}</option>
+                ))}
+              </select>
+            </label>
+            <p className="muted">
+              الأبيات المحفوظة قبل استخدام الموقع: إلى البيت {ar(startTarget.memorized_upto)}.
+            </p>
+            <div className="row">
+              <input
+                type="number"
+                min="0"
+                placeholder="مثال: 93"
+                value={startInput}
+                onChange={(e) => setStartInput(e.target.value)}
+              />
+              <button className="primary" onClick={saveStart}>حفظ</button>
+            </div>
+          </details>
+        )}
+        </>
+      )}
+
+      <nav className="tabbar" aria-label="التنقل">
+        {TABS.map(([id, icon, text]) => (
+          <button
+            key={id}
+            className={tab === id ? "tab on" : "tab"}
+            aria-current={tab === id ? "page" : undefined}
+            onClick={() => { setTab(id); window.scrollTo({ top: 0 }); }}
+          >
+            <span aria-hidden="true">{icon}</span>
+            {text}
+          </button>
+        ))}
+      </nav>
     </main>
   );
 }
 
 /* ---------- plan ---------- */
-function Plan({ plan, setPlan, profiles, upto, me, pace, streak, startFrom, goals }) {
+function Plan({ plan, setPlan, profiles, upto, me, pace, streak, startFrom }) {
+  const [programs, setPrograms] = useState(readPrograms);
+  const [selId, setSelId] = useState(() => programs.find((x) => samePlan(x.plan, plan))?.id ?? null);
+  const [name, setName] = useState(() => programs.find((x) => samePlan(x.plan, plan))?.name ?? "");
+  const [msg, setMsg] = useState("");
+  const selected = programs.find((x) => x.id === selId);
+
   const done = upto(me);
   const remaining = Math.max(TOTAL - done, 0);
   const planned = remaining ? finishDate(remaining, plan, startFrom) : null;
   const atPace =
     remaining && pace ? finishDate(remaining, { base: pace, fast: [], fastCount: 0 }, startFrom) : null;
   const saved = planned && atPace ? Math.round((atPace - planned) / DAY_MS) : 0;
-  const nextGoal = goals.map((g) => g.target).filter((t) => t > done).sort((a, b) => a - b)[0];
-  const next = nextGoal ?? Math.min(TOTAL, (Math.floor(done / 100) + 1) * 100);
+  const monthGoal = MONTHS.find((x) => x.target > done)?.target;
+  const next = monthGoal ?? Math.min(TOTAL, (Math.floor(done / 100) + 1) * 100);
   const nonFriFast = plan.fast.filter((x) => x !== 5).length;
   const weekly = plan.base * (6 - nonFriFast) + plan.fastCount * plan.fast.length;
+  const store = (list) => {
+    setPrograms(list);
+    writePrograms(list);
+  };
+  const change = (next) => {
+    setMsg("");
+    setPlan(next);
+  };
+  const choose = (pr) => {
+    setSelId(pr.id);
+    setName(pr.name);
+    change(pr.plan);
+  };
+  const addProgram = () => {
+    const n = name.trim();
+    if (!n || programs.some((x) => x.name === n)) return setMsg("اكتبي اسمًا جديدًا للبرنامج.");
+    const pr = { id: String(Date.now()), name: n, plan };
+    store([...programs, pr]);
+    setSelId(pr.id);
+    setMsg("تمت إضافة البرنامج ✓");
+  };
+  const updateProgram = () => {
+    const n = name.trim();
+    if (!n || programs.some((x) => x.id !== selId && x.name === n)) return setMsg("اكتبي اسمًا غير مستعمل.");
+    store(programs.map((x) => (x.id === selId ? { ...x, name: n, plan } : x)));
+    setMsg("تم حفظ التعديل ✓");
+  };
+  const removeProgram = () => {
+    store(programs.filter((x) => x.id !== selId));
+    setSelId(null);
+    setName("");
+    setMsg("");
+  };
+  const stepper = (field, min, text) => (
+    <>
+      <p className="sub">{text}</p>
+      <div className="chips" role="group" aria-label={text}>
+        <button className="chip" aria-label="إنقاص" disabled={plan[field] <= min}
+          onClick={() => change({ ...plan, [field]: plan[field] - 1 })}>−</button>
+        <strong className="chip" aria-live="polite">{ar(plan[field])}</strong>
+        <button className="chip" aria-label="زيادة" disabled={plan[field] >= 50}
+          onClick={() => change({ ...plan, [field]: plan[field] + 1 })}>+</button>
+      </div>
+    </>
+  );
   const toggle = (wd) =>
-    setPlan({
+    change({
       ...plan,
       fast: plan.fast.includes(wd) ? plan.fast.filter((x) => x !== wd) : [...plan.fast, wd],
     });
@@ -488,14 +655,21 @@ function Plan({ plan, setPlan, profiles, upto, me, pace, streak, startFrom, goal
       <details className="planner">
         <summary>تعديل الخطة</summary>
 
-        <p className="sub">أبيات في الأيام العادية</p>
+        <p className="sub">برنامج جاهز</p>
         <div className="chips">
-          {[1, 2, 3, 4, 5, 6].map((n) => (
-            <button key={n} className={n === plan.base ? "chip on" : "chip"} onClick={() => setPlan({ ...plan, base: n })}>
-              {ar(n)}
+          {programs.map((pr) => (
+            <button
+              key={pr.id}
+              className={samePlan(plan, pr.plan) ? "chip wide on" : "chip wide"}
+              aria-pressed={samePlan(plan, pr.plan)}
+              onClick={() => choose(pr)}
+            >
+              {pr.name}
             </button>
           ))}
         </div>
+
+        {stepper("base", 0, "أبيات في الأيام العادية")}
 
         <p className="sub">أيام التسريع (حفظ أكثر)</p>
         <div className="chips">
@@ -511,165 +685,306 @@ function Plan({ plan, setPlan, profiles, upto, me, pace, streak, startFrom, goal
           ))}
         </div>
 
-        <p className="sub">أبيات في يوم التسريع</p>
-        <div className="chips">
-          {[3, 4, 5, 6, 8, 10].map((n) => (
-            <button key={n} className={n === plan.fastCount ? "chip on" : "chip"} onClick={() => setPlan({ ...plan, fastCount: n })}>
-              {ar(n)}
-            </button>
-          ))}
-        </div>
+        {stepper("fastCount", 1, "أبيات في يوم التسريع")}
+
+        <label>
+          اسم البرنامج
+          <input type="text" value={name} placeholder="مثال: ٣ أبيات يوميًا"
+            onChange={(e) => { setName(e.target.value); setMsg(""); }} />
+        </label>
+        <button className="check" onClick={addProgram}>إضافة كبرنامج جديد</button>
+        {selected && (
+          <div className="row">
+            <button className="link" onClick={updateProgram}>حفظ التعديل على «{selected.name}»</button>
+            <button className="link danger" onClick={removeProgram}>حذف البرنامج</button>
+          </div>
+        )}
+        {msg && <p className="muted note" role="status">{msg}</p>}
 
         <p className="muted note">
-          مجموع الأسبوع حسب خطتك: <bdi>{ar(weekly)}</bdi> بيتًا (الجمعة راحة إلا إذا اخترتِها يوم تسريع). الخطة مشتركة بينكما.
+          مجموع الأسبوع حسب خطتك: <bdi>{ar(weekly)}</bdi> بيتًا (الجمعة راحة إلا إذا اخترتِها يوم تسريع، والأيام التي عددها ٠ لا تُحسب تقصيرًا). الخطة مشتركة بينكما.
         </p>
       </details>
     </section>
   );
 }
 
-/* ---------- goals ---------- */
-function Goals({ goals, profiles, upto, me, plan, startFrom, onAdd, onRemove }) {
-  const [target, setTarget] = useState("");
-  const [note, setNote] = useState("");
-  const done = upto(me);
-  const nextT = goals.find((g) => g.target > done)?.target;
-  const rest = goals.filter((g) => g.target !== nextT);
-  const ordered = [...rest.filter((g) => g.target > done), ...rest.filter((g) => g.target <= done)];
+/* ---------- day check ---------- */
+const DayCheck = ({ k, label: text, plan, entries, meId, busy, applied, posAt, reached, onToggle }) => {
+  const on = entries.some((e) => e.user_id === meId && e.day === k);
+  const planned = versesOn(plan, parse(k));
+  const sched = applied ? scheduleFor(plan, k) : null;
+  const inPlan = k <= lastEnd();
 
-  const submit = () => {
-    const n = Number(target);
-    if (!Number.isInteger(n) || n < 1 || n > TOTAL) return;
-    onAdd(n, note.trim());
-    setTarget("");
-    setNote("");
+  // where I should be at the end of this day, and whether I am with the program or late
+  const todayKey = key(new Date());
+  const exp = inPlan ? expectedBy(plan, monthIndexFor(k), parse(k)) : null;
+  const covered = !on && isCovered(plan, k, reached);
+  let stat = null;
+  if (covered) stat = ["ok", "محفوظة ✓"];
+  else if (inPlan && k <= todayKey) {
+    const diff = posAt(k) - exp;
+    if (diff > 0) stat = ["ok", `متقدمة بـ ${ar(diff)} ${bayt(diff)} ✓`];
+    else if (diff === 0) stat = ["ok", "على المسار ✓"];
+    else if (k === todayKey) stat = ["late", `باقي ${ar(-diff)} ${bayt(-diff)} لتكوني على المسار`];
+    else stat = ["late", `متأخرة بـ ${ar(-diff)} ${bayt(-diff)}`];
+  }
+  return (
+    <label className="daycheck">
+      <input type="checkbox" checked={on || covered} disabled={busy || covered} onChange={(e) => onToggle(k, e.target.checked)} />
+      <span className="grow">
+        <strong>{text}</strong>
+        {inPlan && (
+          <span className="muted block">
+            المفروض بنهاية اليوم: البيت <bdi>{ar(exp)}</bdi>
+            {stat && <> · <span className={`daystat ${stat[0]}`}>{stat[1]}</span></>}
+          </span>
+        )}
+      </span>
+      <span className="muted">
+        {sched ? (
+          <>الأبيات <bdi className="nums">{label(sched.lo, sched.hi)}</bdi></>
+        ) : planned > 0 ? (
+          `${ar(planned)} ${bayt(planned)}`
+        ) : (
+          "راحة"
+        )}
+      </span>
+    </label>
+  );
+};
+
+/* ---------- month summary (calendar tab) ---------- */
+function MonthSummary({ profiles, upto, plan }) {
+  const todayKey = key(new Date());
+  const idx = monthIndexFor(todayKey);
+  const m = MONTHS[idx];
+  const today = parse(todayKey);
+  const endD = parse(m.end);
+  const daysLeft = Math.max(0, Math.round((endD - today) / DAY_MS) + 1);
+  const expToday = expectedBy(plan, idx, today);
+  const expBefore = expectedBy(plan, idx, addDays(today, -1));
+
+  const statusText = (done) => {
+    if (done >= m.target) return "أتمّت هدف الشهر ✓";
+    const diff = done - expToday;
+    if (diff > 0) return `متقدمة بـ ${ar(diff)} ${bayt(diff)} ✓`;
+    if (diff === 0) return "على المسار ✓";
+    return `متأخرة بـ ${ar(-diff)} ${bayt(-diff)}`;
   };
 
   return (
     <section className="card">
-      <h2>الأهداف</h2>
-      {goals.length === 0 && <p className="muted">لا توجد أهداف بعد. أضيفي أول هدف.</p>}
+      <h2>خطة {m.title}</h2>
+      <p className="muted note">
+        من {longDate(parse(m.start))} إلى {longDate(endD)} · من البيت <bdi>{ar(monthBase(plan, idx))}</bdi> إلى البيت <bdi>{ar(m.target)}</bdi>
+        {daysLeft > 0 && <> · باقي <bdi>{ar(daysLeft)}</bdi> {daysLeft === 1 ? "يوم" : "أيام"}</>}
+      </p>
 
-      <ul className="goals">
-        {ordered.map((g) => {
-          const hit = done >= g.target;
-          const left = g.target - done;
-          const eta = hit ? null : finishDate(left, plan, startFrom);
-          return (
-            <li key={g.id} className={hit ? "goal hit" : "goal"}>
-              <div className="goal-main">
-                <span className="nums"><bdi>{ar(g.target)}</bdi></span>
-                {g.note && <span className="muted"> · {g.note}</span>}
-                <span className="block goal-line">
-                  {hit
-                    ? "تم بلوغه ✓"
-                    : `باقي ${ar(left)} ${left === 1 ? "بيت" : "أبيات"}${eta ? ` · المتوقع ${longDate(eta)}` : ""}`}
-                </span>
-                <span className="muted block">
-                  {profiles
-                    .filter((p) => p.id !== me.id)
-                    .map((p) => {
-                      const r = g.target - upto(p);
-                      return `${arName(p.name)}: ${r <= 0 ? "بلغته ✓" : `باقي ${ar(r)}`}`;
-                    })
-                    .join(" · ")}
-                </span>
-              </div>
-              <button className="link danger" onClick={() => onRemove(g.id)}>حذف</button>
-            </li>
-          );
-        })}
-      </ul>
-
-      <div className="row add-goal">
-        <input
-          type="number"
-          min="1"
-          max={TOTAL}
-          className="goal-num"
-          placeholder="رقم البيت"
-          value={target}
-          onChange={(e) => setTarget(e.target.value)}
-        />
-        <input
-          type="text"
-          placeholder="وصف (اختياري)"
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-        />
-        <button className="primary" onClick={submit}>إضافة</button>
+      <div className="finish">
+        <div>
+          <span className="muted">قبل جلسة اليوم</span>
+          <strong>البيت <bdi>{ar(expBefore)}</bdi></strong>
+        </div>
+        <div className="hl">
+          <span className="muted">المفروض بنهاية اليوم</span>
+          <strong>البيت <bdi>{ar(expToday)}</bdi></strong>
+        </div>
       </div>
-    </section>
-  );
-}
 
-/* ---------- next goal banner ---------- */
-function NextGoal({ goals, upto, me, plan, startFrom }) {
-  const done = upto(me);
-  const next = goals.find((g) => g.target > done);
+      {profiles.map((p) => {
+        const done = upto(p);
+        return (
+          <div className="bar-row" key={p.id}>
+            <div className="bar-head">
+              <strong>{arName(p.name)}</strong>
+              <span className="muted"><bdi>{ar(done)}</bdi> / <bdi>{ar(m.target)}</bdi></span>
+            </div>
+            <div className="bar" role="progressbar" aria-valuemin={0} aria-valuemax={m.target} aria-valuenow={done}>
+              <div className="bar-fill" style={{ width: `${Math.min(100, (done / m.target) * 100)}%` }} />
+            </div>
+            <p className="muted note">{statusText(done)}</p>
+          </div>
+        );
+      })}
 
-  if (!next) {
-    return goals.length ? (
-      <section className="next-goal won">
-        <p className="ng-label">ما شاء الله 🎉</p>
-        <p className="ng-note">أتممتِ كل أهدافك. أضيفي هدفًا جديدًا من قسم الأهداف.</p>
-      </section>
-    ) : null;
-  }
-
-  const prev = Math.max(0, ...goals.filter((g) => g.target <= done).map((g) => g.target));
-  const pct = Math.min(100, Math.max(0, ((done - prev) / (next.target - prev)) * 100));
-  const left = next.target - done;
-  const eta = finishDate(left, plan, startFrom);
-
-  return (
-    <section className="next-goal">
-      <p className="ng-label">🎯 هدفك القادم</p>
-      <p className="ng-num"><bdi>{ar(next.target)}</bdi></p>
-      {next.note && <p className="ng-note">{next.note}</p>}
-      <div className="ng-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
-        <div className="ng-fill" style={{ width: `${pct}%` }} />
-      </div>
-      <p className="ng-left">
-        باقي <b><bdi>{ar(left)}</bdi></b> {left === 1 ? "بيت" : "أبيات"}
-        {eta && <> · المتوقع <b>{longDate(eta)}</b></>}
+      <p className="muted note">
+        {MONTHS.map((x) => `${x.title}: البيت ${ar(x.target)} حتى ${longDate(parse(x.end))}`).join(" — ")}
       </p>
     </section>
   );
 }
 
-/* ---------- history calendar ---------- */
-const DAY_NAMES = ["السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"];
+/* ---------- selected day: quick check box ---------- */
+function DayPanel({ sel, plan, entries, profiles, meId, busy, applied, posAt, reached, onToggle, onRemove }) {
+  const todayKey = key(new Date());
+  const deadline = MONTHS.find((x) => x.end === sel)?.target;
+  const dayEntries = entries.filter((e) => e.day === sel);
 
-function HistoryCalendar({ entries, profiles, meId, onRemove }) {
+  return (
+    <section className="card daypanel">
+      <h2>{sel === todayKey ? "اليوم" : "يوم محدد"} · <span className="muted">{pretty(sel)}</span></h2>
+      {deadline && <p className="muted note">🎯 موعد الوصول إلى البيت <bdi>{ar(deadline)}</bdi></p>}
+      <DayCheck
+        k={sel}
+        label="حفظتُ أبيات هذا اليوم"
+        plan={plan}
+        entries={entries}
+        meId={meId}
+        busy={busy}
+        applied={applied}
+        posAt={posAt}
+        reached={reached}
+        onToggle={onToggle}
+      />
+      {dayEntries.length > 0 && (
+        <ul className="history">
+          {dayEntries.map((e) => (
+            <li key={e.id}>
+              <span>{arName(profiles.find((p) => p.id === e.user_id)?.name)}</span>
+              <div className="hist-right">
+                <bdi className="nums">{label(e.from_verse, e.to_verse)}</bdi>
+                {e.user_id === meId && (
+                  <button className="link danger" onClick={() => onRemove(e.id)}>حذف</button>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/* ---------- monthly plans manager ---------- */
+function MonthsManager({ months, customIds, shared, onAdd, onRemove }) {
+  const last = months[months.length - 1];
+  const defStart = key(addDays(parse(last.end), 1));
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [target, setTarget] = useState("");
+  const startV = start || defStart;
+  const endV = end || key(addDays(parse(startV), 29));
+
+  const submit = () => {
+    if (onAdd(startV, endV, Number(target))) {
+      setStart("");
+      setEnd("");
+      setTarget("");
+    }
+  };
+
+  return (
+    <section className="card">
+      <h2>خطط الأشهر</h2>
+      <ul className="goals">
+        {months.map((m) => (
+          <li key={m.start} className="goal">
+            <div className="goal-main">
+              <strong>{m.title}</strong>
+              <span className="muted block">
+                {longDate(parse(m.start))} ← {longDate(parse(m.end))}
+              </span>
+              <span className="block goal-line">الهدف: البيت <bdi>{ar(m.target)}</bdi></span>
+            </div>
+            {customIds.has(String(m.id)) && (
+              <button className="link danger" onClick={() => onRemove(m.id)}>حذف</button>
+            )}
+          </li>
+        ))}
+      </ul>
+
+      <p className="sub">إضافة شهر جديد (بعد {longDate(parse(last.end))})</p>
+      <div className="month-form">
+        <label>
+          من
+          <input type="date" value={startV} onChange={(e) => setStart(e.target.value)} />
+        </label>
+        <label>
+          إلى
+          <input type="date" value={endV} onChange={(e) => setEnd(e.target.value)} />
+        </label>
+        <label>
+          الوصول إلى البيت
+          <input
+            type="number"
+            min={last.target + 1}
+            max={TOTAL}
+            placeholder={`أكبر من ${last.target}`}
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+          />
+        </label>
+      </div>
+      <button className="check" onClick={submit}>إضافة الشهر</button>
+      {!shared && (
+        <p className="muted note">
+          الأشهر المضافة تُحفظ على هذا الجهاز فقط. لمشاركتها بينكما أنشئي جدول plan_months في Supabase.
+        </p>
+      )}
+    </section>
+  );
+}
+
+/* ---------- calendar ---------- */
+const DAY_NAMES = ["السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"];
+const monthTitle = (d) => d.toLocaleDateString("ar-EG-u-nu-latn", { month: "long", year: "numeric" });
+const monthId = (d) => `${d.getFullYear()}-${d.getMonth()}`;
+// months offered in the picker (the study plan runs Nov 2026 – Feb 2027)
+const PICKER_FROM = new Date(2026, 9, 1);
+
+function HistoryCalendar({ entries, profiles, meId, plan, applied, onApply, sel, setSel }) {
   const now = new Date();
   const todayKey = key(now);
-  const [month, setMonth] = useState(() => new Date(now.getFullYear(), now.getMonth(), 1));
+  const thisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const [month, setMonth] = useState(thisMonth);
   const [who, setWho] = useState(meId);
-  const [sel, setSel] = useState(todayKey);
 
   const mine = entries.filter((e) => e.user_id === who);
   const logged = new Set(mine.map((e) => e.day));
+  const person = profiles.find((p) => p.id === who);
+  const reached = Math.max(person?.memorized_upto ?? 0, ...mine.map((e) => e.to_verse));
   const first = mine.length ? mine.map((e) => e.day).sort()[0] : null;
+  const deadlines = new Map(MONTHS.map((x) => [x.end, x.target]));
 
   const y = month.getFullYear();
   const m = month.getMonth();
   const offset = (month.getDay() + 1) % 7; // week starts on Saturday
   const total = new Date(y, m + 1, 0).getDate();
   const cells = [...Array(offset).fill(null), ...Array.from({ length: total }, (_, i) => i + 1)];
-  const isCurrent = y === now.getFullYear() && m === now.getMonth();
 
-  const status = (k, d) => {
-    if (logged.has(k)) return "done";
-    if (first && k >= first && k < todayKey && new Date(y, m, d).getDay() !== 5) return "miss";
+  const status = (k) => {
+    if (logged.has(k) || isCovered(plan, k, reached)) return "done";
+    // red only on planned days (e.g. Mon/Tue/Wed); other days stay plain if not logged
+    if (first && k >= first && k < todayKey && isPlannedDay(plan, k)) return "miss";
+    if (isPlannedDay(plan, k)) return "plan";
     return "";
   };
+  // verses to print inside a day: what was logged, otherwise what the schedule assigns
+  const versesFor = (k) => {
+    const day = mine.filter((e) => e.day === k);
+    if (day.length)
+      return label(Math.min(...day.map((e) => e.from_verse)), Math.max(...day.map((e) => e.to_verse)));
+    const sc = applied ? scheduleFor(plan, k) : null;
+    return sc ? label(sc.lo, sc.hi) : null;
+  };
+
   const go = (n) => setMonth(new Date(y, m + n, 1));
-  const dayEntries = entries.filter((e) => e.day === sel);
+  const goToday = () => {
+    setMonth(thisMonth);
+    setSel(todayKey);
+  };
+  const lastD = parse(lastEnd());
+  const pickCount = Math.max(15, (lastD.getFullYear() - PICKER_FROM.getFullYear()) * 12 + lastD.getMonth() - PICKER_FROM.getMonth() + 2);
+  const pickMonths = Array.from(
+    { length: pickCount },
+    (_, i) => new Date(PICKER_FROM.getFullYear(), PICKER_FROM.getMonth() + i, 1)
+  );
+  if (!pickMonths.some((d) => monthId(d) === monthId(month))) pickMonths.push(month);
 
   return (
     <section className="card">
-      <h2>السجل</h2>
+      <h2>التقويم</h2>
 
       {profiles.length > 1 && (
         <div className="chips who-tabs" role="group" aria-label="الشخص">
@@ -688,8 +1003,30 @@ function HistoryCalendar({ entries, profiles, meId, onRemove }) {
 
       <div className="cal-head">
         <button className="cal-nav" onClick={() => go(-1)} aria-label="الشهر السابق">›</button>
-        <strong>{month.toLocaleDateString("ar-EG-u-nu-latn", { month: "long", year: "numeric" })}</strong>
-        <button className="cal-nav" onClick={() => go(1)} disabled={isCurrent} aria-label="الشهر التالي">‹</button>
+        <select
+          className="cal-select"
+          value={monthId(month)}
+          onChange={(e) => {
+            const [yy, mm] = e.target.value.split("-").map(Number);
+            setMonth(new Date(yy, mm, 1));
+          }}
+          aria-label="اختيار الشهر"
+        >
+          {pickMonths.map((d) => (
+            <option key={monthId(d)} value={monthId(d)}>{monthTitle(d)}</option>
+          ))}
+        </select>
+        <button className="cal-nav" onClick={() => go(1)} aria-label="الشهر التالي">‹</button>
+      </div>
+
+      <div className="cal-tools">
+        <button className="link" onClick={goToday} disabled={monthId(month) === monthId(thisMonth) && sel === todayKey}>
+          العودة إلى اليوم
+        </button>
+        <label className="cal-switch">
+          <input type="checkbox" checked={applied} onChange={(e) => onApply(e.target.checked)} />
+          إظهار أبيات كل يوم
+        </label>
       </div>
 
       <div className="cal-grid cal-names">
@@ -701,44 +1038,24 @@ function HistoryCalendar({ entries, profiles, meId, onRemove }) {
         {cells.map((d, i) => {
           if (d === null) return <span key={`e${i}`} />;
           const k = key(new Date(y, m, d));
-          const st = status(k, d);
+          const v = versesFor(k);
           return (
             <button
               key={k}
-              className={`cal-day ${st} ${k === sel ? "sel" : ""} ${k === todayKey ? "today" : ""}`}
+              className={`cal-day ${status(k)} ${k === sel ? "sel" : ""} ${k === todayKey ? "today" : ""} ${deadlines.has(k) ? "deadline" : ""}`}
               onClick={() => setSel(k)}
               aria-label={pretty(k)}
             >
-              {d}
+              <span className="cal-num">{d}</span>
+              {v && <bdi className="cal-v">{v}</bdi>}
             </button>
           );
         })}
       </div>
 
       <p className="cal-legend muted">
-        <span className="dot done" /> سجّلت <span className="dot miss" /> فاتها اليوم
+        <span className="dot done" /> محفوظ <span className="dot miss" /> فاتها يوم مخطَّط <span className="dot plan" /> يوم مخطَّط <span className="dot goal" /> موعد هدف
       </p>
-
-      <div className="cal-detail">
-        <strong>{pretty(sel)}</strong>
-        {dayEntries.length === 0 ? (
-          <p className="muted note">لا توجد تسجيلات في هذا اليوم.</p>
-        ) : (
-          <ul className="history">
-            {dayEntries.map((e) => (
-              <li key={e.id}>
-                <span>{arName(profiles.find((p) => p.id === e.user_id)?.name)}</span>
-                <div className="hist-right">
-                  <bdi className="nums">{label(e.from_verse, e.to_verse)}</bdi>
-                  {e.user_id === meId && (
-                    <button className="link danger" onClick={() => onRemove(e.id)}>حذف</button>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
     </section>
   );
 }
