@@ -333,7 +333,7 @@ function Home({ user }) {
     }
     if (!rv.error && rv.data) {
       setRevisionsDb(true);
-      setRevisions(rv.data.map((r) => ({ day: r.day, from: r.from_verse, to: r.to_verse })));
+      setRevisions(rv.data.map((r) => ({ day: r.day, from: r.from_verse, to: r.to_verse, approved: r.approved !== false })));
     }
     setLoaded(true);
   }, []);
@@ -343,7 +343,10 @@ function Home({ user }) {
   }, [load]);
 
   MONTHS = buildMonths(extra);
-  REVISIONS = new Map(revisions.map((r) => [r.day, r]));
+  // proposals do not affect the schedule until the admin agrees
+  const agreed = revisions.filter((r) => r.approved !== false);
+  const pending = revisions.filter((r) => r.approved === false).sort((x, y) => (x.day < y.day ? -1 : 1));
+  REVISIONS = new Map(agreed.map((r) => [r.day, r]));
 
   if (!loaded) return <p className="center">{err || "جارٍ التحميل…"}</p>;
 
@@ -418,7 +421,7 @@ function Home({ user }) {
       return setErr(`أدخلي أبياتًا صحيحة بين ١ و ${ar(TOTAL)}.`), false;
     setErr("");
     if (revisionsDb) {
-      run(supabase.from("revisions").upsert({ day, from_verse: a, to_verse: b }));
+      run(supabase.from("revisions").upsert({ day, from_verse: a, to_verse: b, approved: true }));
     } else {
       const next = [...revisions.filter((r) => r.day !== day), { day, from: a, to: b }];
       setRevisions(next);
@@ -432,6 +435,19 @@ function Home({ user }) {
     setRevisions(next);
     writeLocalRevisions(next);
   };
+  // returns an error message, or "" when the proposal was sent
+  const proposeRevision = async (day, a, b) => {
+    if (!day || day < key(new Date())) return "اختاري تاريخًا من اليوم فصاعدًا.";
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a < 1 || b < a || b > TOTAL)
+      return `أدخلي أبياتًا صحيحة بين ١ و ${ar(TOTAL)}.`;
+    const { error } = await supabase
+      .from("revisions")
+      .insert({ day, from_verse: a, to_verse: b, approved: false, proposed_by: user.id });
+    if (error) return error.code === "23505" ? "يوجد يوم مراجعة أو اقتراح بهذا التاريخ." : error.message;
+    load();
+    return "";
+  };
+  const approveRevision = (day) => run(supabase.from("revisions").update({ approved: true }).eq("day", day));
   const addMonth = (start, end, target) => {
     const last = MONTHS[MONTHS.length - 1];
     if (!start || !end) return setErr("اختاري تاريخ البداية والنهاية."), false;
@@ -480,6 +496,20 @@ function Home({ user }) {
 
       {tab === "home" && (
         <>
+          {isAdmin && pending.length > 0 && (
+            <section className="card">
+              <h2>اقتراحات المراجعة</h2>
+              <ul className="goals">
+                {pending.map((r) => (
+                  <li key={r.day} className="goal">
+                    <RevisionInfo r={r} />
+                    <button className="link" onClick={() => approveRevision(r.day)}>موافقة</button>
+                    <button className="link danger" onClick={() => removeRevision(r.day)}>رفض</button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           <HistoryCalendar
             entries={entries}
             profiles={profiles}
@@ -504,6 +534,9 @@ function Home({ user }) {
             onRemove={remove}
           />
           <MonthSummary profiles={profiles} upto={upto} plan={plan} />
+          {!isAdmin && revisionsDb && (
+            <ProposeRevision pending={pending} onPropose={proposeRevision} onWithdraw={removeRevision} />
+          )}
         </>
       )}
 
@@ -521,7 +554,7 @@ function Home({ user }) {
           />
 
           <RevisionsManager
-            revisions={revisions}
+            revisions={agreed}
             shared={revisionsDb}
             onAdd={addRevision}
             onRemove={removeRevision}
@@ -915,6 +948,61 @@ function DayPanel({ sel, plan, entries, profiles, meId, busy, applied, posAt, re
 }
 
 /* ---------- revision days ---------- */
+const RevisionInfo = ({ r }) => (
+  <div className="goal-main">
+    <strong>{longDate(parse(r.day))}</strong>
+    <span className="block goal-line">من البيت <bdi>{ar(r.from)}</bdi> إلى البيت <bdi>{ar(r.to)}</bdi></span>
+  </div>
+);
+
+function ProposeRevision({ pending, onPropose, onWithdraw }) {
+  const [day, setDay] = useState("");
+  const [a, setA] = useState("");
+  const [b, setB] = useState("");
+  const [msg, setMsg] = useState("");
+
+  const submit = async () => {
+    const error = await onPropose(day, Number(a), Number(b));
+    setMsg(error || "تم إرسال الاقتراح ✓");
+    if (!error) {
+      setDay("");
+      setA("");
+      setB("");
+    }
+  };
+
+  return (
+    <section className="card">
+      <h2>اقتراح يوم مراجعة</h2>
+      <ul className="goals">
+        {pending.map((r) => (
+          <li key={r.day} className="goal">
+            <RevisionInfo r={r} />
+            <span className="muted">بانتظار الموافقة</span>
+            <button className="link danger" onClick={() => onWithdraw(r.day)}>سحب</button>
+          </li>
+        ))}
+      </ul>
+      <div className="month-form">
+        <label>
+          من البيت
+          <input type="number" min="1" max={TOTAL} value={a} onChange={(e) => setA(e.target.value)} />
+        </label>
+        <label>
+          إلى البيت
+          <input type="number" min="1" max={TOTAL} value={b} onChange={(e) => setB(e.target.value)} />
+        </label>
+        <label>
+          التاريخ
+          <input type="date" min={key(new Date())} value={day} onChange={(e) => setDay(e.target.value)} />
+        </label>
+      </div>
+      <button className="check" onClick={submit}>إرسال الاقتراح</button>
+      {msg && <p className="muted note" role="status">{msg}</p>}
+    </section>
+  );
+}
+
 function RevisionsManager({ revisions, shared, onAdd, onRemove }) {
   const [day, setDay] = useState("");
   const [a, setA] = useState("");
@@ -1168,7 +1256,7 @@ function HistoryCalendar({ entries, profiles, meId, plan, applied, onApply, sel,
       </div>
 
       <p className="cal-legend muted">
-        <span className="dot done" /> محفوظ <span className="dot miss" /> فاتها يوم مخطَّط <span className="dot plan" /> يوم مخطَّط <span className="dot goal" /> موعد الإختبار <span className="dot rev" /> مراجعة
+        <span className="dot done" /> محفوظ <span className="dot miss" /> فاتها يوم مخطَّط <span className="dot plan" /> يوم مخطَّط <span className="dot goal" /> موعد هدف <span className="dot rev" /> مراجعة
       </p>
     </section>
   );
